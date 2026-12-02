@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 
 """
-加密货币 5分钟 布林信号策略 + 成交量信号 + 涨跌幅信号
+加密货币 5分钟 布林信号策略 + 成交量激增信号 + 实体突破信号 + MA55趋势信号
 
 使用方法：
 
@@ -18,9 +18,6 @@
 开启详细诊断：
     python okx_5m.py BTC --debug
 
-自定义成交量信号阈值：
-    python okx_5m.py BTC --live --vol-threshold 1.5
-
 自定义成交量激增阈值：
     python okx_5m.py BTC --live --surge-ratio 4.0
 
@@ -29,20 +26,13 @@
     TELEGRAM_5m_CHAT_ID_{SYMBOL}   每个交易对独立 Chat ID（优先）
     TELEGRAM_5m_CHAT_ID            通用 Chat ID（回退）
 
-    例如：
-        TELEGRAM_BOT_TOKEN=xxx
-        TELEGRAM_5m_CHAT_ID_BTC=123456789
-        TELEGRAM_5m_CHAT_ID_ETH=987654321
-        TELEGRAM_5m_CHAT_ID=555555555   # 其它交易对用这个
-
 策略：
     布林：20周期，2倍标准差
-    成交量：K0 >= (K2 + K3 + K4) × vol_threshold
-    成交量冷却：5分钟
     成交量激增：K0 >= K1 × surge_ratio
-    涨跌幅：当前振幅 >= 前5根平均振幅 * 2
-    涨跌幅：绝对涨跌幅 >= 0.6%
-    涨跌幅冷却：5分钟
+    实体突破：K0 实体 > 前20根每一根实体，且 |涨跌幅| >= 0.6%
+    MA55 趋势：
+        看空：K4 开/收在 MA55 上方，K3/K2/K1 开收均在 MA55 下方
+        看多：K4 开/收在 MA55 下方，K3/K2/K1 开收均在 MA55 上方
 
 日志：
     自动清理，只保留最近 LOG_RETENTION_DAYS 天
@@ -86,8 +76,8 @@ VOLUME_COOLDOWN = timedelta(minutes=15)
 
 AMPLITUDE_COOLDOWN = timedelta(minutes=15)
 
-# 成交量信号默认阈值：K0 >= (K2+K3+K4) × 阈值
-DEFAULT_VOL_THRESHOLD = 1.15
+# MA55 冷却
+MA55_COOLDOWN = timedelta(minutes=15)
 
 # 成交量激增倍数阈值：K0 >= K1 × 阈值
 VOLUME_SURGE_RATIO = 3.5
@@ -97,6 +87,9 @@ BODY_BREAK_LOOKBACK = 20
 
 # 实体信号最小涨跌幅过滤（%），避免小实体噪音
 BODY_MIN_CHANGE_PCT = 0.6
+
+# MA55 周期
+MA55_LOOKBACK = 55
 
 # 日志保留天数
 LOG_RETENTION_DAYS = 3
@@ -116,11 +109,11 @@ BASE_URL = (
 CHAT_ID_MAP = {
     "BTC":  "-5068436114",
     "ETH":  "-5068436114",
-    "XKORU":  "-5068436114", # 3 35
+    "XKORU":  "-5068436114",  # 3 35
 
     "XSOXL": "-4850300375",
     "XSNDK": "-4850300375",
-    "XNVDA": "-4850300375", # 2 5
+    "XNVDA": "-4850300375",  # 2 5
     "XSHKYNIX": "-4850300375",
     "XMU": "-4850300375",
 }
@@ -249,8 +242,9 @@ def cleanup_old_logs(retention_days=LOG_RETENTION_DAYS):
        -> 文件名日期早于 cutoff 的直接删除
 
     2. 持续追加的实时日志：
-       {symbol}_5m_volume_signal.txt
        {symbol}_5m_volume_surge_signal.txt
+       {symbol}_5m_body_break_signal.txt
+       {symbol}_5m_ma55_signal.txt
        -> 按记录中的时间戳（YYYY-MM-DD HH:MM）过滤，只保留最近 N 天
     """
 
@@ -292,9 +286,9 @@ def cleanup_old_logs(retention_days=LOG_RETENTION_DAYS):
 
     # ---------- 2. 持续追加的实时日志 ----------
     append_suffixes = (
-       "_5m_volume_signal.txt",
         "_5m_volume_surge_signal.txt",
         "_5m_body_break_signal.txt",
+        "_5m_ma55_signal.txt",
     )
 
     # 匹配 "⏰ 时间: 2026-11-04 14:00 ~ 2026-11-04 14:15"
@@ -488,7 +482,7 @@ def get_candles(inst_id="BTC-USDT-SWAP", bar=BAR_INTERVAL):
 
 
 # ============================================================
-# 布林指标
+# 布林指标 + MA55
 # ============================================================
 
 def add_indicators(df):
@@ -530,63 +524,10 @@ def add_indicators(df):
         df["body"].shift(1).rolling(BODY_BREAK_LOOKBACK).max()
     )
 
+    # MA55
+    df["ma55"] = df["close"].rolling(MA55_LOOKBACK).mean()
+
     return df
-
-
-# ============================================================
-# 成交量信号
-# ============================================================
-
-def detect_volume_signal(df, threshold=DEFAULT_VOL_THRESHOLD):
-    """
-    成交量信号：
-
-    K0 >= (K2 + K3 + K4) × threshold
-
-    threshold 默认 1.0（即原逻辑 K0 >= K2+K3+K4）
-
-    K0：当前检测K线
-    K1：前1根
-    K2：前2根
-    K3：前3根
-    K4：前4根
-    """
-
-    if len(df) < 5:
-        return None
-
-    k0 = df.iloc[-1]
-    k1 = df.iloc[-2]
-    k2 = df.iloc[-3]
-    k3 = df.iloc[-4]
-    k4 = df.iloc[-5]
-
-    sum_vol = k2["vol"] + k3["vol"] + k4["vol"]
-
-    if sum_vol <= 0:
-        return None
-
-    required = sum_vol * threshold
-
-    if k0["vol"] >= required:
-
-        ratio = k0["vol"] / sum_vol
-
-        return {
-            "k0": k0,
-            "k1": k1,
-            "k2": k2,
-            "k3": k3,
-            "k4": k4,
-            "k0_vol": k0["vol"],
-            "sum_vol": sum_vol,
-            "required": required,
-            "threshold": threshold,
-            "ratio": ratio,
-            "ts": k0["ts"]
-        }
-
-    return None
 
 
 # ============================================================
@@ -671,6 +612,7 @@ def detect_volume_surge_signal(df, surge_ratio=VOLUME_SURGE_RATIO):
 
     return None
 
+
 # ============================================================
 # 实体突破信号（K0 实体 > 前20根每一根实体）
 # ============================================================
@@ -719,29 +661,81 @@ def detect_body_break_signal(
 
 
 # ============================================================
-# 信号格式化
+# MA55 趋势信号
 # ============================================================
 
-def format_volume_signal(k, result):
+def detect_ma55_signal(df):
+    """
+    MA55 趋势信号：
 
-    ts1 = (k["ts"] - BAR_DURATION).strftime("%m-%d %H:%M")
-    ts2 = k["ts"].strftime("%m-%d %H:%M")
+    看空：
+        K4 的 open 或 close 在 MA55 上方
+        且 K3 / K2 / K1 的 open 和 close 全部在 MA55 下方
 
-    text = (
-        f"{ts1} ~ {ts2} | "
-        f"{k['close']:,.2f} | "
-        f"{k['vol']:,.2f} | "
-        f"{k['change_pct']:,.2f}%\n"
+    看多：
+        K4 的 open 或 close 在 MA55 下方
+        且 K3 / K2 / K1 的 open 和 close 全部在 MA55 上方
+
+    K1：前1根，K2：前2根，K3：前3根，K4：前4根
+    """
+
+    if len(df) < MA55_LOOKBACK + 5:
+        return None
+
+    k1 = df.iloc[-2]
+    k2 = df.iloc[-3]
+    k3 = df.iloc[-4]
+    k4 = df.iloc[-5]
+
+    ma55 = k4["ma55"]
+    if pd.isna(ma55):
+        return None
+
+    # K4 的 open 或 close 在 MA55 上方
+    k4_above = (k4["open"] > ma55) or (k4["close"] > ma55)
+    # K4 的 open 或 close 在 MA55 下方
+    k4_below = (k4["open"] < ma55) or (k4["close"] < ma55)
+
+    # K3/K2/K1 的 open 和 close 全部在 MA55 下方
+    k123_all_below = all(
+        (k["open"] < k["ma55"]) and (k["close"] < k["ma55"])
+        for k in (k1, k2, k3)
     )
 
-    text += (
-        f" - 成交量信号: "
-        f"({result['ratio']:.2f}倍, "
-        f"阈值 {result['threshold']:.2f}x)\n"
+    # K3/K2/K1 的 open 和 close 全部在 MA55 上方
+    k123_all_above = all(
+        (k["open"] > k["ma55"]) and (k["close"] > k["ma55"])
+        for k in (k1, k2, k3)
     )
 
-    return text
+    if k4_above and k123_all_below:
+        return {
+            "direction": "short",
+            "k1": k1,
+            "k2": k2,
+            "k3": k3,
+            "k4": k4,
+            "ma55": ma55,
+            "ts": k1["ts"],  # 用 K1 时间作为信号时间
+        }
 
+    if k4_below and k123_all_above:
+        return {
+            "direction": "long",
+            "k1": k1,
+            "k2": k2,
+            "k3": k3,
+            "k4": k4,
+            "ma55": ma55,
+            "ts": k1["ts"],
+        }
+
+    return None
+
+
+# ============================================================
+# 信号格式化
+# ============================================================
 
 def format_volume_surge_signal(k, result):
 
@@ -810,6 +804,29 @@ def format_body_break_signal(k, result):
 
     return text
 
+
+def format_ma55_signal(k, result):
+
+    ts1 = (k["ts"] - BAR_DURATION).strftime("%m-%d %H:%M")
+    ts2 = k["ts"].strftime("%m-%d %H:%M")
+
+    direction = "看多" if result["direction"] == "long" else "看空"
+
+    text = (
+        f"{ts1} ~ {ts2} | "
+        f"{k['close']:,.2f} | "
+        f"{k['vol']:,.2f} | "
+        f"{k['change_pct']:,.2f}%\n"
+    )
+
+    text += (
+        f" - MA55 趋势信号: {direction}, "
+        f"MA55 {result['ma55']:,.2f}\n"
+    )
+
+    return text
+
+
 # ============================================================
 # 模拟模式：扫描指定日期
 # ============================================================
@@ -819,7 +836,6 @@ def scan_date(
     symbol_name,
     target_date,
     debug=False,
-    vol_threshold=DEFAULT_VOL_THRESHOLD,
     surge_ratio=VOLUME_SURGE_RATIO,
 ):
 
@@ -830,9 +846,6 @@ def scan_date(
     # 历史模拟同样只使用已收盘K线
     df = df[df["confirm"] == "1"].copy().reset_index(drop=True)
 
-    if debug:
-        debug_volume(df, target_date, symbol_name, vol_threshold)
-
     target_start = pd.Timestamp(target_date)
     target_end = target_start + pd.Timedelta(days=1)
 
@@ -841,30 +854,9 @@ def scan_date(
         f"{target_date.strftime('%Y%m%d')}_signal_5m.txt"
     )
 
-    total_volume = 0
     total_volume_surge = 0
 
     out_lines = []
-
-    # ------------------------------
-    # 成交量信号扫描
-    # ------------------------------
-    for i in range(4, len(df)):
-
-        k0 = df.iloc[i]
-
-        if not (target_start <= k0["ts"] < target_end):
-            continue
-
-        sub = df.iloc[:i + 1]
-
-        result = detect_volume_signal(sub, threshold=vol_threshold)
-
-        if result:
-
-            text = format_volume_signal(k0, result)
-            out_lines.append(text + "-" * 30 + "\n")
-            total_volume += 1
 
     # ------------------------------
     # 成交量激增信号扫描（K0 >= K1*ratio）
@@ -885,7 +877,6 @@ def scan_date(
             text = format_volume_surge_signal(k0, result)
             out_lines.append(text + "-" * 30 + "\n")
             total_volume_surge += 1
-
 
     # ------------------------------
     # 实体突破信号扫描
@@ -909,15 +900,35 @@ def scan_date(
             total_body_break += 1
 
     # ------------------------------
+    # MA55 趋势信号扫描
+    # ------------------------------
+    total_ma55 = 0
+
+    for i in range(MA55_LOOKBACK + 4, len(df)):
+
+        k1 = df.iloc[i]
+
+        if not (target_start <= k1["ts"] < target_end):
+            continue
+
+        sub = df.iloc[:i + 1]
+
+        result = detect_ma55_signal(sub)
+
+        if result:
+            text = format_ma55_signal(k1, result)
+            out_lines.append(text + "-" * 30 + "\n")
+            total_ma55 += 1
+
+    # ------------------------------
     # 输出文件
     # ------------------------------
     with open(log_file, "w", encoding="utf-8") as f:
 
-        f.write(f"成交量信号阈值: {vol_threshold:.2f}x\n")
         f.write(f"成交量激增阈值: {surge_ratio:.2f}x\n")
-        f.write(f"成交量信号数量: {total_volume}\n")
         f.write(f"成交量激增信号数量: {total_volume_surge}\n\n")
         f.write(f"实体突破信号数量: {total_body_break}\n")
+        f.write(f"MA55 趋势信号数量: {total_ma55}\n")
 
         for line in out_lines:
             f.write(line)
@@ -925,121 +936,16 @@ def scan_date(
     print("\n========== 模拟扫描结果 ==========")
     print(f"交易对: {symbol_name}")
     print(f"日期: {target_date}")
-    print(f"成交量信号阈值: {vol_threshold:.2f}x")
     print(f"成交量激增阈值: {surge_ratio:.2f}x")
-    print(f"成交量信号: {total_volume}")
     print(f"成交量激增信号: {total_volume_surge}")
     print(f"实体突破信号: {total_body_break}")
+    print(f"MA55 趋势信号: {total_ma55}")
     print(f"结果文件: {log_file}")
 
     if out_lines:
         print(f"\n=== {symbol_name} {target_date} 信号明细 ===")
         for line in out_lines:
             print(line)
-
-
-# ============================================================
-# 实时成交量诊断
-# ============================================================
-
-def debug_latest_volume(df, symbol_name, threshold=DEFAULT_VOL_THRESHOLD):
-
-    if len(df) < 5:
-        print("历史K线不足5根，无法检测")
-        return
-
-    k0 = df.iloc[-1]
-    k1 = df.iloc[-2]
-    k2 = df.iloc[-3]
-    k3 = df.iloc[-4]
-    k4 = df.iloc[-5]
-
-    sum_vol = k2["vol"] + k3["vol"] + k4["vol"]
-    ratio = k0["vol"] / sum_vol if sum_vol > 0 else 0
-    required = sum_vol * threshold
-
-    print("\n========== 实时成交量诊断 ==========")
-    print(f"交易对: {symbol_name}")
-    print(f"K0 时间: {k0['ts']}")
-    print(f"K0 收盘价: {k0['close']:,.2f}")
-    print(f"K0 成交量: {k0['vol']:,.2f}")
-    print(f"K1 时间: {k1['ts']}")
-    print(f"K1 成交量: {k1['vol']:,.2f}")
-    print(f"K2 时间: {k2['ts']}")
-    print(f"K2 成交量: {k2['vol']:,.2f}")
-    print(f"K3 时间: {k3['ts']}")
-    print(f"K3 成交量: {k3['vol']:,.2f}")
-    print(f"K4 时间: {k4['ts']}")
-    print(f"K4 成交量: {k4['vol']:,.2f}")
-    print("------------------------------------")
-    print(f"K2+K3+K4: {sum_vol:,.2f}")
-    print(f"K0成交量: {k0['vol']:,.2f}")
-    print(f"成交量倍数: {ratio:.2f}x")
-    print(f"信号阈值: {threshold:.2f}x")
-    print(f"要求成交量: {required:,.2f}")
-    print(
-        f"检测结果: "
-        f"{'满足条件' if k0['vol'] >= required and sum_vol > 0 else '不满足条件'}"
-    )
-    print("====================================\n")
-
-
-# ============================================================
-# 实时成交量信号
-# ============================================================
-
-def check_volume_latest(
-    df,
-    symbol_name="BTC",
-    threshold=DEFAULT_VOL_THRESHOLD
-):
-
-    result = detect_volume_signal(df, threshold=threshold)
-
-    if not result:
-        print(f"{symbol_name} 最新已收盘K线无成交量信号")
-        return
-
-    k0 = result["k0"]
-    now_ts = result["ts"]
-
-    print(
-        f"{symbol_name} 检测到成交量信号 "
-        f"{result['ratio']:.2f}倍（阈值 {threshold:.2f}x）"
-    )
-
-    if not allow_signal(
-        "volume",
-        symbol_name,
-        now_ts,
-        VOLUME_COOLDOWN
-    ):
-        print(f"{symbol_name} 成交量信号已经发送或处于冷却中")
-        return
-
-    ts1 = (k0["ts"] - BAR_DURATION).strftime("%Y-%m-%d %H:%M")
-    ts2 = k0["ts"].strftime("%Y-%m-%d %H:%M")
-
-    msg = f"📊 {symbol_name} 5m 成交量信号\n"
-    msg += f"⏰ 时间: {ts1} ~ {ts2}\n"
-    msg += f"💰 价格: {k0['close']:,.2f}\n"
-    msg += f"📉 涨跌幅: {k0['change_pct']:,.2f}%\n\n"
-    msg += f"🔥 当前成交量: {result['k0_vol']:,.2f}\n"
-    msg += f"⚡ 成交量倍数: {result['ratio']:.2f}x\n\n"
-    msg += f"K2+K3+K4: {result['sum_vol']:,.2f}\n"
-    msg += f"要求成交量: {result['required']:,.2f}\n"
-    msg += f"🔴 条件: K0 >= (K2+K3+K4) × {threshold:.2f}"
-
-    if send_message(msg, symbol_name):
-
-        mark_signal_sent("volume", symbol_name, now_ts)
-
-        log_file = f"{symbol_name}_5m_volume_signal.txt"
-
-        with open(log_file, "a", encoding="utf-8") as f:
-            f.write(msg + "\n\n")
-
-        print(f"已发送 {symbol_name} 实时成交量信号")
 
 
 # ============================================================
@@ -1162,78 +1068,64 @@ def check_body_break_latest(
 
         print(f"已发送 {symbol_name} 实时实体突破信号")
 
+
 # ============================================================
-# 历史成交量诊断
+# 实时 MA55 趋势信号
 # ============================================================
 
-def debug_volume(
-    df,
-    target_date,
-    symbol_name="BTC",
-    threshold=DEFAULT_VOL_THRESHOLD
-):
+def check_ma55_latest(df, symbol_name="BTC"):
 
-    target_start = pd.Timestamp(target_date)
-    target_end = target_start + pd.Timedelta(minutes=15)
+    result = detect_ma55_signal(df)
 
-    print(f"\n=== {symbol_name} 数据诊断 ===")
-    print(f"总K线数: {len(df)}")
-    print(f"数据范围: {df['ts'].min()} ~ {df['ts'].max()}")
-    print(f"目标日期: {target_date}")
-    print(f"成交量信号阈值: {threshold:.2f}x")
-
-    if (
-        df["ts"].max() < target_start
-        or df["ts"].min() >= target_end
-    ):
-        print(f"目标日期 {target_date} 不在数据范围内")
+    if not result:
+        print(f"{symbol_name} 最新已收盘K线无 MA55 趋势信号")
         return
 
-    print(
-        f"\n=== {symbol_name} "
-        f"{target_date} 全部K线成交量对比 ==="
-    )
+    k1 = result["k1"]
+    now_ts = result["ts"]
+    direction = result["direction"]
+
+    signal_type = f"ma55_{direction}"
+    direction_cn = "看多" if direction == "long" else "看空"
 
     print(
-        f"{'时间':<18}"
-        f"{'K0成交量':>16}"
-        f"{'K2+K3+K4':>16}"
-        f"{'比值':>10}"
-        f"{'满足?':>10}"
+        f"{symbol_name} 检测到 MA55 趋势信号: {direction_cn}"
     )
 
-    print("-" * 75)
+    if not allow_signal(
+        signal_type,
+        symbol_name,
+        now_ts,
+        MA55_COOLDOWN
+    ):
+        print(f"{symbol_name} MA55 趋势信号已经发送或处于冷却中")
+        return
 
-    for i in range(4, len(df)):
+    ts1 = (k1["ts"] - BAR_DURATION).strftime("%Y-%m-%d %H:%M")
+    ts2 = k1["ts"].strftime("%Y-%m-%d %H:%M")
 
-        k0 = df.iloc[i]
+    emoji = "📈" if direction == "long" else "📉"
 
-        if not (target_start <= k0["ts"] < target_end):
-            continue
+    msg = f"{emoji} {symbol_name} 5m MA55 趋势信号 ({direction_cn})\n"
+    msg += f"⏰ 时间: {ts1} ~ {ts2}\n"
+    msg += f"💰 价格: {k1['close']:,.2f}\n"
+    msg += f"📉 涨跌幅: {k1['change_pct']:+,.2f}%\n"
+    msg += f"📏 MA55: {result['ma55']:,.2f}\n\n"
+    if direction == "short":
+        msg += "🔴 条件: K4 开/收在 MA55 上方，K3/K2/K1 开收均在 MA55 下方"
+    else:
+        msg += "🟢 条件: K4 开/收在 MA55 下方，K3/K2/K1 开收均在 MA55 上方"
 
-        k2 = df.iloc[i - 2]
-        k3 = df.iloc[i - 3]
-        k4 = df.iloc[i - 4]
+    if send_message(msg, symbol_name):
 
-        sum_vol = k2["vol"] + k3["vol"] + k4["vol"]
-        ratio = k0["vol"] / sum_vol if sum_vol > 0 else 0
-        required = sum_vol * threshold
+        mark_signal_sent(signal_type, symbol_name, now_ts)
 
-        ok = (
-            "是"
-            if sum_vol > 0 and k0["vol"] >= required
-            else "否"
-        )
+        log_file = f"{symbol_name}_5m_ma55_signal.txt"
 
-        ts = k0["ts"].strftime("%m-%d %H:%M")
+        with open(log_file, "a", encoding="utf-8") as f:
+            f.write(msg + "\n\n")
 
-        print(
-            f"{ts:<18}"
-            f"{k0['vol']:>16,.2f}"
-            f"{sum_vol:>16,.2f}"
-            f"{ratio:>10.2f}"
-            f"{ok:>10}"
-        )
+        print(f"已发送 {symbol_name} 实时 MA55 趋势信号")
 
 
 # ============================================================
@@ -1243,13 +1135,11 @@ def debug_volume(
 def run_live(
     df,
     symbol_name,
-    vol_threshold=DEFAULT_VOL_THRESHOLD,
     surge_ratio=VOLUME_SURGE_RATIO,
 ):
 
     print("\n========== 实时监控 ==========")
     print(f"交易对: {symbol_name}")
-    print(f"成交量信号阈值: {vol_threshold:.2f}x")
     print(f"成交量激增阈值: {surge_ratio:.2f}x")
     print(f"原始K线数量: {len(df)}")
 
@@ -1271,17 +1161,14 @@ def run_live(
     print(f"最新成交量: {latest['vol']:,.2f}")
     print(f"最新涨跌幅: {latest['change_pct']:+.2f}%")
 
-    # 实时成交量诊断
-    debug_latest_volume(closed_df, symbol_name, vol_threshold)
-
-    # 检测成交量信号
-    check_volume_latest(closed_df, symbol_name, vol_threshold)
-
     # 检测成交量激增信号
     check_volume_surge_latest(closed_df, symbol_name, surge_ratio)
 
     # 检测实体突破信号
     check_body_break_latest(closed_df, symbol_name)
+
+    # 检测 MA55 趋势信号
+    check_ma55_latest(closed_df, symbol_name)
 
     print("\n========== 实时检测完成 ==========")
 
@@ -1294,7 +1181,7 @@ def parse_args():
 
     parser = argparse.ArgumentParser(
         description=(
-            "加密货币 5m 布林 + 成交量 信号策略"
+            "加密货币 5m 布林 + 成交量激增 + 实体突破 + MA55 信号策略"
         ),
         formatter_class=argparse.RawTextHelpFormatter
     )
@@ -1320,17 +1207,7 @@ def parse_args():
     parser.add_argument(
         "--debug",
         action="store_true",
-        help="显示历史成交量诊断"
-    )
-
-    parser.add_argument(
-        "--vol-threshold",
-        type=float,
-        default=DEFAULT_VOL_THRESHOLD,
-        help=(
-            "成交量信号阈值：K0 >= (K2+K3+K4) × 阈值\n"
-            f"默认 {DEFAULT_VOL_THRESHOLD:.1f}（即 K0 >= K2+K3+K4）"
-        )
+        help="显示历史诊断"
     )
 
     parser.add_argument(
@@ -1379,12 +1256,7 @@ def main():
     inst_id = SYMBOL_MAP[symbol]
     bar = BAR_INTERVAL
 
-    vol_threshold = args.vol_threshold
     surge_ratio = args.surge_ratio
-
-    if vol_threshold <= 0:
-        print("--vol-threshold 必须大于 0")
-        sys.exit(1)
 
     if surge_ratio <= 0:
         print("--surge-ratio 必须大于 0")
@@ -1418,7 +1290,6 @@ def main():
     if not args.live:
         print(f"目标日期: {target_date}")
 
-    print(f"成交量信号阈值: {vol_threshold:.2f}x")
     print(f"成交量激增阈值: {surge_ratio:.2f}x")
 
     # 显示当前交易对使用的 Chat ID
@@ -1445,7 +1316,7 @@ def main():
 
         # 实时模式
         if args.live:
-            run_live(df, symbol, vol_threshold, surge_ratio)
+            run_live(df, symbol, surge_ratio)
 
         # 模拟模式
         else:
@@ -1454,7 +1325,6 @@ def main():
                 symbol,
                 target_date,
                 debug=args.debug,
-                vol_threshold=vol_threshold,
                 surge_ratio=surge_ratio,
             )
 
@@ -1464,5 +1334,4 @@ def main():
 
 
 if __name__ == "__main__":
-    # send_message("OKX 5m 策略启动成功", "BTC")
     main()
