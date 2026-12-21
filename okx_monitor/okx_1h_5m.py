@@ -72,7 +72,7 @@ SIGNAL_COOLDOWN = timedelta(minutes=60)
 LOG_RETENTION_DAYS = 3
 
 # 状态文件
-STATE_FILE = "okx_5m_state.json"
+STATE_FILE = "okx_1h_5m_state.json"
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 
@@ -90,6 +90,7 @@ CHAT_ID_MAP = {
     "XSOXL": "-4850300375",
     "XSNDK": "-4850300375",
     "XNVDA": "-4850300375",
+    "XANT": "-4850300375",
 
     "ZEC":   "-4836241115",
     "HYPE":  "-4836241115",
@@ -106,16 +107,17 @@ def get_chat_id(symbol):
 # ============================================================
 
 SYMBOL_MAP = {
-    "BTC":   "BTC-USDT",
-    "ETH":   "ETH-USDT",
-    "SOL":   "SOL-USDT",
-    "ZEC":   "ZEC-USDT",
-    "HYPE":  "HYPE-USDT",
-    "XAU":   "XAU-USDT",
-    "XQQQ":  "XQQQ-USDT",
-    "XSNDK": "XSNDK-USDT",
-    "XSOXL": "XSOXL-USDT",
-    "XNVDA": "XNVDA-USDT",
+    "BTC":   "BTC-USDT-SWAP",
+    "ETH":   "ETH-USDT-SWAP",
+    "SOL":   "SOL-USDT-SWAP",
+    "ZEC":   "ZEC-USDT-SWAP",
+    "HYPE":  "HYPE-USDT-SWAP",
+    "XAU":   "XAU-USDT-SWAP",
+    "XQQQ":  "XQQQ-USDT-SWAP",
+    "XSNDK": "XSNDK-USDT-SWAP",
+    "XSOXL": "XSOXL-USDT-SWAP",
+    "XNVDA": "XNVDA-USDT-SWAP",
+    "XANT":  "XANT-USDT-SWAP",
 }
 
 
@@ -519,10 +521,10 @@ def check_hourly_latest(df, symbol_name="BTC"):
 
     if signal == "bull":
         emoji = "📈"
-        title = f"{symbol_name} 5m 看多信号（h0 & h1 双阳线）"
+        title = f"{symbol_name} 1h 看多信号（h0 & h1 双阳线）"
     else:
         emoji = "📉"
-        title = f"{symbol_name} 5m 看空信号（h0 & h1 双阴线）"
+        title = f"{symbol_name} 1h 看空信号（h0 & h1 双阴线）"
 
     msg = f"{emoji} {title}\n"
     msg += f"⏰ 时间: {h1_end}\n"
