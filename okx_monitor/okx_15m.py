@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 
 """
-加密货币 15分钟 成交量激增 + MA55 穿透 + 振幅波动 信号
+加密货币 15分钟 成交量激增 + MA55 穿透 信号
 
 使用方法：
 
@@ -15,11 +15,8 @@
 模拟模式：
     python okx_15m.py BTC --date 2026-12-13
 
-模拟 + 振幅诊断：
-    python okx_15m.py BTC --date 2026-12-13 --debug-amplitude
-
 自定义阈值：
-    python okx_15m.py BTC --live --surge-ratio 4.0 --amp-threshold 0.66 --amp-change-min 0.6 --ma55-ratio 2.5
+    python okx_15m.py BTC --live --surge-ratio 4.0 --ma55-ratio 2.5
 
 信号：
     1. 成交量激增：K0 >= K1 × surge_ratio（默认 4.0）
@@ -29,12 +26,6 @@
         下方实体 = MA55 - min(open,close)
         看空：K0 阴线，下方实体 >= 上方实体 × ratio（默认 3）
         看多：K0 阳线，上方实体 >= 下方实体 × ratio
-    3. 振幅波动（★ 双条件）：
-        振幅 = (high - low) / prev_close × 100% >= amp_threshold
-        且涨跌幅满足：
-            涨幅 > amp_change_min   → 反弹看空
-            跌幅 < -amp_change_min  → 反弹看多
-        （|涨跌幅| <= amp_change_min 不报警）
 
 时间：北京时间 UTC+8
 """
@@ -71,9 +62,7 @@ SIGNAL_COOLDOWN = timedelta(minutes=15)
 
 VOLUME_SURGE_RATIO = 4
 MA55_LOOKBACK = 55
-MA55_PIERCE_RATIO = 3.0 
-AMPLITUDE_THRESHOLD = 0.66   # 震幅过滤阈值（%）
-AMPLITUDE_CHANGE_MIN = 0.26   # 涨跌幅过滤阈值（%）
+MA55_PIERCE_RATIO = 3.0
 
 INTRABAR_MIN_PROGRESS = 1.0 / 3.0
 INTRABAR_EXTRAPOLATE = True
@@ -92,7 +81,7 @@ CHAT_ID_MAP = {
     "XSOXL": "-4850300375",
     "XSNDK": "-4850300375",
     "XNVDA": "-4850300375",
-    "XANT": "-4850300375",
+    "XANT":  "-4850300375",
     "ZEC":   "-4836241115",
     "HYPE":  "-4836241115",
     "XAU":   "-4836241115",
@@ -209,7 +198,6 @@ def cleanup_old_logs(retention_days=LOG_RETENTION_DAYS):
     append_suffixes = (
         "_15m_volume_surge_signal.txt",
         "_15m_ma55_signal.txt",
-        "_15m_amplitude_signal.txt",
         "_15m_volume_signal.txt",
         "_15m_body_break_signal.txt",
     )
@@ -357,15 +345,11 @@ def add_indicators(df):
     df = df.copy()
     df["change_pct"] = (df["close"] - df["open"]) / df["open"] * 100
     df["ma55"] = df["close"].rolling(MA55_LOOKBACK).mean()
-    df["prev_close"] = df["close"].shift(1)
-    df["amplitude_pct"] = (
-        (df["high"] - df["low"]) / df["prev_close"] * 100
-    )
     return df
 
 
 # ============================================================
-# 数据范围检查 + 诊断
+# 数据范围检查
 # ============================================================
 
 def check_data_range(df, target_date):
@@ -393,78 +377,6 @@ def check_data_range(df, target_date):
 
     print(f"✅ 目标日期共有 {len(in_range)} 根 K 线")
     return True
-
-
-def debug_amplitude(
-    df, target_date, symbol_name="BTC",
-    threshold=AMPLITUDE_THRESHOLD,
-    change_min=AMPLITUDE_CHANGE_MIN,
-):
-    target_start = pd.Timestamp(target_date)
-    target_end = target_start + pd.Timedelta(days=1)
-
-    print(
-        f"\n=== {symbol_name} {target_date} 振幅诊断"
-        f"（振幅 >= {threshold:.2f}% 且 |涨跌幅| > {change_min:.2f}%）==="
-    )
-    print(
-        f"{'时间':<18}{'振幅%':>10}{'涨跌幅%':>12}"
-        f"{'方向':>10}{'满足?':>10}"
-    )
-    print("-" * 62)
-
-    count = 0
-    hit = 0
-    max_amp = 0.0
-
-    for i in range(1, len(df)):
-        k0 = df.iloc[i]
-        if not (target_start <= k0["ts"] < target_end):
-            continue
-
-        prev_close = df.iloc[i - 1]["close"]
-        if pd.isna(prev_close) or prev_close <= 0:
-            continue
-
-        amp = (k0["high"] - k0["low"]) / prev_close * 100
-        chg = k0["change_pct"]
-
-        if chg > change_min:
-            direction = "反弹看空"
-            direction_ok = True
-        elif chg < -change_min:
-            direction = "反弹看多"
-            direction_ok = True
-        else:
-            direction = "过滤"
-            direction_ok = False
-
-        ok = "是" if amp >= threshold and direction_ok else "否"
-        if ok == "是":
-            hit += 1
-        if amp > max_amp:
-            max_amp = amp
-
-        count += 1
-        ts = k0["ts"].strftime("%m-%d %H:%M")
-        print(
-            f"{ts:<18}{amp:>10.3f}{chg:>12.3f}"
-            f"{direction:>10}{ok:>10}"
-        )
-
-    if count == 0:
-        print("⚠️ 目标日期没有任何 K 线数据！")
-    else:
-        print(
-            f"\n共 {count} 根 K 线，最大振幅 {max_amp:.3f}%，"
-            f"双条件同时满足的有 {hit} 根"
-        )
-        if hit == 0:
-            print(
-                f"👉 振幅 >= {threshold:.2f}% 且 "
-                f"|涨跌幅| > {change_min:.2f}% 一根都没有命中，"
-                f"可以尝试调低 --amp-threshold 或 --amp-change-min"
-            )
 
 
 # ============================================================
@@ -542,63 +454,6 @@ def detect_ma55_signal(df, ratio=MA55_PIERCE_RATIO):
             }
 
     return None
-
-
-# ============================================================
-# 信号 3：振幅波动（★ 双条件）
-# ============================================================
-
-def detect_amplitude_signal(
-    df,
-    threshold=AMPLITUDE_THRESHOLD,
-    min_change_pct=AMPLITUDE_CHANGE_MIN,
-):
-    """
-    振幅波动信号（双条件）：
-
-    条件 1：振幅 = (high - low) / prev_close × 100% >= threshold
-    条件 2：涨跌幅满足：
-        涨幅 > min_change_pct    → 反弹看空
-        跌幅 < -min_change_pct   → 反弹看多
-        |涨跌幅| <= min_change_pct → 不报警
-    """
-    if len(df) < 2:
-        return None
-
-    k0 = df.iloc[-1]
-    k1 = df.iloc[-2]
-    prev_close = k1["close"]
-    if pd.isna(prev_close) or prev_close <= 0:
-        return None
-
-    amplitude_pct = (k0["high"] - k0["low"]) / prev_close * 100
-    if amplitude_pct < threshold:
-        return None
-
-    change_pct = k0["change_pct"]
-    if pd.isna(change_pct):
-        return None
-
-    # ★ 新增涨跌幅过滤
-    if change_pct > min_change_pct:
-        direction = "short"
-        direction_cn = "反弹看空"
-    elif change_pct < -min_change_pct:
-        direction = "long"
-        direction_cn = "反弹看多"
-    else:
-        return None
-
-    return {
-        "k0": k0, "k1": k1,
-        "amplitude_pct": amplitude_pct,
-        "change_pct": change_pct,
-        "direction": direction,
-        "direction_cn": direction_cn,
-        "threshold": threshold,
-        "min_change_pct": min_change_pct,
-        "ts": k0["ts"],
-    }
 
 
 # ============================================================
@@ -688,25 +543,6 @@ def format_ma55_signal(k, result):
     return text
 
 
-def format_amplitude_signal(k, result):
-    ts1 = k["ts"].strftime("%m-%d %H:%M")
-    ts2 = (k["ts"] + BAR_DURATION).strftime("%m-%d %H:%M")
-    text = (
-        f"{ts1} ~ {ts2} | "
-        f"{k['close']:,.2f} | "
-        f"{k['vol']:,.2f} | "
-        f"{k['change_pct']:+,.2f}%\n"
-    )
-    text += (
-        f" - 振幅波动信号（{result['direction_cn']}）: "
-        f"振幅 {result['amplitude_pct']:.2f}% "
-        f"(>= {result['threshold']:.2f}%) 且 "
-        f"涨跌幅 {result['change_pct']:+.2f}% "
-        f"(|x| > {result['min_change_pct']:.2f}%)\n"
-    )
-    return text
-
-
 # ============================================================
 # 模拟模式扫描
 # ============================================================
@@ -714,10 +550,7 @@ def format_amplitude_signal(k, result):
 def scan_date(
     df, symbol_name, target_date,
     surge_ratio=VOLUME_SURGE_RATIO,
-    amp_threshold=AMPLITUDE_THRESHOLD,
-    amp_change_min=AMPLITUDE_CHANGE_MIN,
     ma55_ratio=MA55_PIERCE_RATIO,
-    debug_amplitude_flag=False,
 ):
     print(f"开始模拟扫描 {symbol_name} 日期 {target_date}...")
 
@@ -726,11 +559,6 @@ def scan_date(
     if not check_data_range(df, target_date):
         print("❌ 无法扫描：目标日期不在 OKX 返回的数据范围内")
         return
-
-    if debug_amplitude_flag:
-        debug_amplitude(
-            df, target_date, symbol_name, amp_threshold, amp_change_min
-        )
 
     target_start = pd.Timestamp(target_date)
     target_end = target_start + pd.Timedelta(days=1)
@@ -742,7 +570,6 @@ def scan_date(
 
     total_volume_surge = 0
     total_ma55 = 0
-    total_amplitude = 0
     out_lines = []
 
     # 成交量激增
@@ -771,31 +598,11 @@ def scan_date(
             )
             total_ma55 += 1
 
-    # 振幅波动（★ 双条件）
-    for i in range(1, len(df)):
-        k0 = df.iloc[i]
-        if not (target_start <= k0["ts"] < target_end):
-            continue
-        sub = df.iloc[:i + 1]
-        result = detect_amplitude_signal(
-            sub,
-            threshold=amp_threshold,
-            min_change_pct=amp_change_min,
-        )
-        if result:
-            out_lines.append(
-                format_amplitude_signal(k0, result) + "-" * 30 + "\n"
-            )
-            total_amplitude += 1
-
     with open(log_file, "w", encoding="utf-8") as f:
         f.write(f"成交量激增阈值: {surge_ratio:.2f}x\n")
         f.write(f"MA55 穿透倍数阈值: {ma55_ratio:.2f}x\n")
-        f.write(f"振幅波动阈值: {amp_threshold:.2f}%\n")
-        f.write(f"涨跌幅过滤阈值: |x| > {amp_change_min:.2f}%\n")
         f.write(f"成交量激增信号数量: {total_volume_surge}\n")
-        f.write(f"MA55 穿透信号数量: {total_ma55}\n")
-        f.write(f"振幅波动信号数量: {total_amplitude}\n\n")
+        f.write(f"MA55 穿透信号数量: {total_ma55}\n\n")
         for line in out_lines:
             f.write(line)
 
@@ -804,11 +611,8 @@ def scan_date(
     print(f"日期: {target_date}")
     print(f"成交量激增阈值: {surge_ratio:.2f}x")
     print(f"MA55 穿透倍数阈值: {ma55_ratio:.2f}x")
-    print(f"振幅波动阈值: {amp_threshold:.2f}%")
-    print(f"涨跌幅过滤阈值: |x| > {amp_change_min:.2f}%")
     print(f"成交量激增信号: {total_volume_surge}")
     print(f"MA55 穿透信号: {total_ma55}")
-    print(f"振幅波动信号: {total_amplitude}")
     print(f"结果文件: {log_file}")
 
     if out_lines:
@@ -947,85 +751,12 @@ def check_ma55_latest(
 
 
 # ============================================================
-# 实时：振幅波动（★ 双条件）
-# ============================================================
-
-def check_amplitude_latest(
-    df, symbol_name="BTC",
-    amp_threshold=AMPLITUDE_THRESHOLD,
-    amp_change_min=AMPLITUDE_CHANGE_MIN,
-    intrabar_ctx=None,
-):
-    result = detect_amplitude_signal(
-        df, threshold=amp_threshold, min_change_pct=amp_change_min
-    )
-    if not result:
-        print(f"{symbol_name} 最新K线无振幅波动信号")
-        return
-
-    k0 = result["k0"]
-    now_ts = result["ts"]
-    emoji = "🟢" if result["direction"] == "long" else "🔴"
-
-    print(
-        f"{symbol_name} 检测到振幅波动信号（{result['direction_cn']}，"
-        f"振幅 {result['amplitude_pct']:.2f}%，"
-        f"涨跌幅 {result['change_pct']:+.2f}%）"
-    )
-
-    if not allow_signal("amplitude", symbol_name, now_ts, SIGNAL_COOLDOWN):
-        print(f"{symbol_name} 振幅波动信号已发送或冷却中")
-        return
-
-    ts1 = k0["ts"].strftime("%Y-%m-%d %H:%M")
-    ts2 = (k0["ts"] + BAR_DURATION).strftime("%Y-%m-%d %H:%M")
-
-    tag = "（盘中预估）" if intrabar_ctx else ""
-    msg = f"{emoji} {symbol_name} 15m 振幅波动信号（{result['direction_cn']}）{tag}\n"
-    msg += f"⏰ 时间: {ts1} ~ {ts2}\n"
-    msg += f"💰 价格: {k0['close']:,.2f}\n"
-    msg += f"📉 涨跌幅: {result['change_pct']:+,.2f}%\n"
-    msg += f"📊 振幅: {result['amplitude_pct']:.2f}% "
-    msg += f"(阈值 {amp_threshold:.2f}%)\n"
-    msg += (
-        f"📐 计算: (high {k0['high']:,.2f} - low {k0['low']:,.2f}) "
-        f"/ prev_close {result['k1']['close']:,.2f}\n"
-    )
-
-    if intrabar_ctx:
-        msg += f"⏳ 盘中进度: {intrabar_ctx['progress']*100:.0f}%\n"
-
-    msg += "\n"
-    if result["direction"] == "long":
-        msg += (
-            f"🟢 条件: 振幅 >= {amp_threshold:.2f}% 且 "
-            f"跌幅 < -{amp_change_min:.2f}% → 反弹看多"
-        )
-    else:
-        msg += (
-            f"🔴 条件: 振幅 >= {amp_threshold:.2f}% 且 "
-            f"涨幅 > +{amp_change_min:.2f}% → 反弹看空"
-        )
-
-    if send_message(msg, symbol_name):
-        mark_signal_sent("amplitude", symbol_name, now_ts)
-        with open(
-            f"{symbol_name}_15m_amplitude_signal.txt",
-            "a", encoding="utf-8",
-        ) as f:
-            f.write(msg + "\n\n")
-        print(f"已发送 {symbol_name} 振幅波动信号（{result['direction_cn']}）")
-
-
-# ============================================================
 # 实时模式入口
 # ============================================================
 
 def run_live(
     df, symbol_name,
     surge_ratio=VOLUME_SURGE_RATIO,
-    amp_threshold=AMPLITUDE_THRESHOLD,
-    amp_change_min=AMPLITUDE_CHANGE_MIN,
     ma55_ratio=MA55_PIERCE_RATIO,
     intrabar=False,
 ):
@@ -1037,8 +768,6 @@ def run_live(
     )
     print(f"成交量激增阈值: {surge_ratio:.2f}x")
     print(f"MA55 穿透倍数阈值: {ma55_ratio:.2f}x")
-    print(f"振幅波动阈值: {amp_threshold:.2f}%")
-    print(f"涨跌幅过滤阈值: |x| > {amp_change_min:.2f}%")
 
     if intrabar:
         ctx = get_intrabar_context(df)
@@ -1055,9 +784,6 @@ def run_live(
                 f"估算完整量 {ctx['vol_est']:,.2f}"
             )
             check_ma55_latest(df, symbol_name, ma55_ratio, ctx)
-            check_amplitude_latest(
-                df, symbol_name, amp_threshold, amp_change_min, ctx
-            )
 
             if ctx["progress"] < INTRABAR_MIN_PROGRESS:
                 print(
@@ -1088,24 +814,15 @@ def run_live(
     print(f"最新收盘价格: {latest['close']:,.2f}")
     print(f"最新成交量: {latest['vol']:,.2f}")
     print(f"最新涨跌幅: {latest['change_pct']:+.2f}%")
-    amp_val = latest["amplitude_pct"]
+    ma55_val = latest["ma55"]
     print(
-        f"最新振幅: {amp_val:.2f}%"
-        if not pd.isna(amp_val)
-        else "最新振幅: N/A"
-    )
-    ma_val = latest["ma55"]
-    print(
-        f"最新 MA55: {ma_val:,.2f}"
-        if not pd.isna(ma_val)
+        f"最新 MA55: {ma55_val:,.2f}"
+        if not pd.isna(ma55_val)
         else "最新 MA55: N/A"
     )
 
     check_ma55_latest(closed_df, symbol_name, ma55_ratio)
     check_volume_surge_latest(closed_df, symbol_name, surge_ratio)
-    check_amplitude_latest(
-        closed_df, symbol_name, amp_threshold, amp_change_min
-    )
 
     print("\n========== 实时检测完成 ==========")
 
@@ -1116,7 +833,7 @@ def run_live(
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="加密货币 15m 成交量激增 + MA55 穿透 + 振幅波动",
+        description="加密货币 15m 成交量激增 + MA55 穿透",
         formatter_class=argparse.RawTextHelpFormatter,
     )
     parser.add_argument("symbol", help="交易对，例如 BTC / ETH / SOL")
@@ -1138,22 +855,6 @@ def parse_args():
         help=f"成交量激增阈值（默认 {VOLUME_SURGE_RATIO:.1f}）",
     )
     parser.add_argument(
-        "--amp-threshold", type=float, default=AMPLITUDE_THRESHOLD,
-        help=(
-            "振幅阈值（%%）：振幅 = (high - low) / prev_close × 100%%\n"
-            f"默认 {AMPLITUDE_THRESHOLD:.2f}%%"
-        ),
-    )
-    parser.add_argument(
-        "--amp-change-min", type=float, default=AMPLITUDE_CHANGE_MIN,
-        help=(
-            "振幅信号的涨跌幅过滤阈值（%%）：\n"
-            "  涨幅 > 阈值    → 反弹看空\n"
-            "  跌幅 < -阈值   → 反弹看多\n"
-            f"默认 {AMPLITUDE_CHANGE_MIN:.2f}%%"
-        ),
-    )
-    parser.add_argument(
         "--ma55-ratio", type=float, default=MA55_PIERCE_RATIO,
         help=(
             "MA55 穿透倍数阈值：\n"
@@ -1161,10 +862,6 @@ def parse_args():
             "  阳线：上方实体 >= 下方实体 × ratio  → 看多\n"
             f"默认 {MA55_PIERCE_RATIO:.1f}"
         ),
-    )
-    parser.add_argument(
-        "--debug-amplitude", action="store_true",
-        help="模拟模式：打印目标日每根 K 线的振幅 + 涨跌幅，用于诊断",
     )
     return parser.parse_args()
 
@@ -1186,18 +883,10 @@ def main():
 
     inst_id = SYMBOL_MAP[symbol]
     surge_ratio = args.surge_ratio
-    amp_threshold = args.amp_threshold
-    amp_change_min = args.amp_change_min
     ma55_ratio = args.ma55_ratio
 
     if surge_ratio <= 0:
         print("--surge-ratio 必须大于 0")
-        sys.exit(1)
-    if amp_threshold <= 0:
-        print("--amp-threshold 必须大于 0")
-        sys.exit(1)
-    if amp_change_min < 0:
-        print("--amp-change-min 不能为负")
         sys.exit(1)
     if ma55_ratio <= 0:
         print("--ma55-ratio 必须大于 0")
@@ -1219,8 +908,6 @@ def main():
     )
     print(f"成交量激增阈值: {surge_ratio:.2f}x")
     print(f"MA55 穿透倍数阈值: {ma55_ratio:.2f}x")
-    print(f"振幅波动阈值: {amp_threshold:.2f}%")
-    print(f"涨跌幅过滤阈值: |x| > {amp_change_min:.2f}%")
 
     target_date = None
     if not live:
@@ -1256,17 +943,14 @@ def main():
         if live:
             run_live(
                 df, symbol, surge_ratio,
-                amp_threshold, amp_change_min, ma55_ratio,
+                ma55_ratio,
                 intrabar=intrabar,
             )
         else:
             scan_date(
                 df, symbol, target_date,
                 surge_ratio=surge_ratio,
-                amp_threshold=amp_threshold,
-                amp_change_min=amp_change_min,
                 ma55_ratio=ma55_ratio,
-                debug_amplitude_flag=args.debug_amplitude,
             )
 
     except Exception as e:
