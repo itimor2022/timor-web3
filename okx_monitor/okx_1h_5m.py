@@ -85,13 +85,12 @@ CHAT_ID_MAP = {
     "BTC":   "-5068436114",
     "ETH":   "-5068436114",
     "SOL":   "-5068436114",
-
     "XQQQ":  "-4850300375",
     "XSOXL": "-4850300375",
     "XSNDK": "-4850300375",
     "XNVDA": "-4850300375",
     "XANT": "-4850300375",
-
+    "XMU":  "-4850300375",
     "ZEC":   "-4836241115",
     "HYPE":  "-4836241115",
     "XAU":   "-4836241115",
@@ -112,12 +111,13 @@ SYMBOL_MAP = {
     "SOL":   "SOL-USDT-SWAP",
     "ZEC":   "ZEC-USDT-SWAP",
     "HYPE":  "HYPE-USDT-SWAP",
-    "XAU":   "XAU-USDT-SWAP",
-    "XQQQ":  "XQQQ-USDT-SWAP",
-    "XSNDK": "XSNDK-USDT-SWAP",
-    "XSOXL": "XSOXL-USDT-SWAP",
-    "XNVDA": "XNVDA-USDT-SWAP",
-    "XANT":  "XANT-USDT-SWAP",
+    "XAU":   "AU-USDT-SWAP",
+    "XQQQ":  "QQQ-USDT-SWAP",
+    "XSNDK": "SNDK-USDT-SWAP",
+    "XSOXL": "SOXL-USDT-SWAP",
+    "XNVDA": "NVDA-USDT-SWAP",
+    "XANT":  "ANT-USDT-SWAP",
+    "XMU":  "MU-USDT-SWAP",
 }
 
 
