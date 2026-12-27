@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 
 """
-加密货币 15分钟 成交量激增 + MA55 穿透 信号
+加密货币 15分钟 成交量激增 + MA55 穿透 + 影线 信号
 
 使用方法：
 
@@ -16,7 +16,7 @@
     python okx_15m.py BTC --date 2026-12-13
 
 自定义阈值：
-    python okx_15m.py BTC --live --surge-ratio 4.0 --ma55-ratio 2.5
+    python okx_15m.py BTC --live --surge-ratio 4.0 --ma55-ratio 2.5 --wick-min-pct 0.4 --wick-recent-bars 5
 
 信号：
     1. 成交量激增：K0 >= K1 × surge_ratio（默认 4.0）
@@ -26,6 +26,11 @@
         下方实体 = MA55 - min(open,close)
         看空：K0 阴线，下方实体 >= 上方实体 × ratio（默认 3）
         看多：K0 阳线，上方实体 >= 下方实体 × ratio
+    3. 影线信号：
+        上影线 = high - max(open, close)，幅度% = 上影线 / max(open,close) × 100
+        下影线 = min(open, close) - low，幅度% = 下影线 / min(open,close) × 100
+        看空：K0 上影线幅度 > 0.25%，且最近 5 根（含 K0）中有 K 的最高价 = 近 50 根最高价
+        看多：K0 下影线幅度 > 0.25%，且最近 5 根（含 K0）中有 K 的最低价 = 近 50 根最低价
 
 时间：北京时间 UTC+8
 """
@@ -61,8 +66,12 @@ BAR_DURATION = timedelta(minutes=15)
 SIGNAL_COOLDOWN = timedelta(minutes=15)
 
 VOLUME_SURGE_RATIO = 4
-MA55_LOOKBACK = 55
+MA55_LOOKBACK = 53
 MA55_PIERCE_RATIO = 3.0
+
+WICK_LOOKBACK = 37
+WICK_MIN_PCT = 0.25
+WICK_RECENT_BARS = 5
 
 INTRABAR_MIN_PROGRESS = 1.0 / 3.0
 INTRABAR_EXTRAPOLATE = True
@@ -82,7 +91,7 @@ CHAT_ID_MAP = {
     "XSNDK": "-4850300375",
     "XNVDA": "-4850300375",
     "XANT":  "-4850300375",
-    "XMU":  "-4850300375",
+    "XMU":   "-4850300375",
     "ZEC":   "-4836241115",
     "HYPE":  "-4836241115",
     "XAU":   "-4836241115",
@@ -105,7 +114,7 @@ SYMBOL_MAP = {
     "XSOXL": "SOXL-USDT-SWAP",
     "XNVDA": "NVDA-USDT-SWAP",
     "XANT":  "ANT-USDT-SWAP",
-    "XMU":  "MU-USDT-SWAP",
+    "XMU":   "MU-USDT-SWAP",
 }
 
 
@@ -202,6 +211,7 @@ def cleanup_old_logs(retention_days=LOG_RETENTION_DAYS):
         "_15m_ma55_signal.txt",
         "_15m_volume_signal.txt",
         "_15m_body_break_signal.txt",
+        "_15m_wick_signal.txt",
     )
 
     ts_pattern = re.compile(
@@ -459,6 +469,92 @@ def detect_ma55_signal(df, ratio=MA55_PIERCE_RATIO):
 
 
 # ============================================================
+# 信号 3：影线信号（近50根新高/新低 + K0长影线）
+# 说明：
+#   - "近50根"窗口以 K0 为基准（K0 + 前49根）
+#   - "新高/新低"不要求 K0 自己达到，最近 recent_bars 根内
+#     有一根 K 的 high/low 达到近50最高/最低即可
+#   - 影线幅度看 K0（信号K）
+# ============================================================
+
+def detect_wick_signal(
+    df,
+    lookback=WICK_LOOKBACK,
+    min_pct=WICK_MIN_PCT,
+    recent_bars=WICK_RECENT_BARS,
+):
+    if len(df) < lookback:
+        return None
+
+    k0 = df.iloc[-1]
+
+    # 最近 lookback 根（含K0）作为50根窗口
+    window_50 = df.iloc[-lookback:]
+    recent_high = float(window_50["high"].max())
+    recent_low = float(window_50["low"].min())
+
+    # 最近 recent_bars 根（含K0）
+    recent_bars_df = df.iloc[-recent_bars:] if len(df) >= recent_bars else df
+
+    tol = 1e-9
+    has_high_in_recent = bool(
+        (recent_bars_df["high"] >= recent_high - tol).any()
+    )
+    has_low_in_recent = bool(
+        (recent_bars_df["low"] <= recent_low + tol).any()
+    )
+
+    # K0 影线幅度
+    open_ = float(k0["open"])
+    close = float(k0["close"])
+    high = float(k0["high"])
+    low = float(k0["low"])
+
+    body_top = max(open_, close)
+    body_bottom = min(open_, close)
+
+    upper_wick = high - body_top
+    upper_wick_pct = (upper_wick / body_top * 100.0) if body_top > 0 else 0.0
+
+    lower_wick = body_bottom - low
+    lower_wick_pct = (lower_wick / body_bottom * 100.0) if body_bottom > 0 else 0.0
+
+    # 看空：最近5根有K达到50最高，且K0上影线 > min_pct
+    if has_high_in_recent and upper_wick_pct > min_pct:
+        return {
+            "direction": "short",
+            "k0": k0,
+            "wick_type": "upper",
+            "wick": upper_wick,
+            "wick_pct": upper_wick_pct,
+            "recent_high": recent_high,
+            "recent_low": recent_low,
+            "lookback": lookback,
+            "min_pct": min_pct,
+            "recent_bars": recent_bars,
+            "ts": k0["ts"],
+        }
+
+    # 看多：最近5根有K达到50最低，且K0下影线 > min_pct
+    if has_low_in_recent and lower_wick_pct > min_pct:
+        return {
+            "direction": "long",
+            "k0": k0,
+            "wick_type": "lower",
+            "wick": lower_wick,
+            "wick_pct": lower_wick_pct,
+            "recent_high": recent_high,
+            "recent_low": recent_low,
+            "lookback": lookback,
+            "min_pct": min_pct,
+            "recent_bars": recent_bars,
+            "ts": k0["ts"],
+        }
+
+    return None
+
+
+# ============================================================
 # 盘中上下文
 # ============================================================
 
@@ -545,6 +641,27 @@ def format_ma55_signal(k, result):
     return text
 
 
+def format_wick_signal(k, result):
+    ts1 = k["ts"].strftime("%m-%d %H:%M")
+    ts2 = (k["ts"] + BAR_DURATION).strftime("%m-%d %H:%M")
+    direction_cn = "看空" if result["direction"] == "short" else "看多"
+    wick_cn = "上影线" if result["wick_type"] == "upper" else "下影线"
+    text = (
+        f"{ts1} ~ {ts2} | "
+        f"{k['close']:,.2f} | "
+        f"{k['change_pct']:+,.2f}%\n"
+    )
+    text += (
+        f" - {wick_cn}信号（{direction_cn}）: "
+        f"K0 幅度 {result['wick_pct']:.2f}% "
+        f"(阈值 {result['min_pct']:.2f}%) | "
+        f"近{result['lookback']}高 {result['recent_high']:,.2f} / "
+        f"近{result['lookback']}低 {result['recent_low']:,.2f} | "
+        f"近{result['recent_bars']}根内有K达到\n"
+    )
+    return text
+
+
 # ============================================================
 # 模拟模式扫描
 # ============================================================
@@ -553,6 +670,8 @@ def scan_date(
     df, symbol_name, target_date,
     surge_ratio=VOLUME_SURGE_RATIO,
     ma55_ratio=MA55_PIERCE_RATIO,
+    wick_min_pct=WICK_MIN_PCT,
+    wick_recent_bars=WICK_RECENT_BARS,
 ):
     print(f"开始模拟扫描 {symbol_name} 日期 {target_date}...")
 
@@ -572,6 +691,7 @@ def scan_date(
 
     total_volume_surge = 0
     total_ma55 = 0
+    total_wick = 0
     out_lines = []
 
     # 成交量激增
@@ -600,11 +720,29 @@ def scan_date(
             )
             total_ma55 += 1
 
+    # 影线信号
+    for i in range(WICK_LOOKBACK - 1, len(df)):
+        k0 = df.iloc[i]
+        if not (target_start <= k0["ts"] < target_end):
+            continue
+        sub = df.iloc[:i + 1]
+        result = detect_wick_signal(
+            sub, min_pct=wick_min_pct, recent_bars=wick_recent_bars
+        )
+        if result:
+            out_lines.append(
+                format_wick_signal(k0, result) + "-" * 30 + "\n"
+            )
+            total_wick += 1
+
     with open(log_file, "w", encoding="utf-8") as f:
         f.write(f"成交量激增阈值: {surge_ratio:.2f}x\n")
         f.write(f"MA55 穿透倍数阈值: {ma55_ratio:.2f}x\n")
+        f.write(f"影线最小幅度阈值: {wick_min_pct:.2f}%\n")
+        f.write(f"影线新高/新低回溯根数: {wick_recent_bars}\n")
         f.write(f"成交量激增信号数量: {total_volume_surge}\n")
-        f.write(f"MA55 穿透信号数量: {total_ma55}\n\n")
+        f.write(f"MA55 穿透信号数量: {total_ma55}\n")
+        f.write(f"影线信号数量: {total_wick}\n\n")
         for line in out_lines:
             f.write(line)
 
@@ -613,8 +751,11 @@ def scan_date(
     print(f"日期: {target_date}")
     print(f"成交量激增阈值: {surge_ratio:.2f}x")
     print(f"MA55 穿透倍数阈值: {ma55_ratio:.2f}x")
+    print(f"影线最小幅度阈值: {wick_min_pct:.2f}%")
+    print(f"影线新高/新低回溯根数: {wick_recent_bars}")
     print(f"成交量激增信号: {total_volume_surge}")
     print(f"MA55 穿透信号: {total_ma55}")
+    print(f"影线信号: {total_wick}")
     print(f"结果文件: {log_file}")
 
     if out_lines:
@@ -753,6 +894,89 @@ def check_ma55_latest(
 
 
 # ============================================================
+# 实时：影线信号
+# ============================================================
+
+def check_wick_latest(
+    df, symbol_name="BTC",
+    wick_min_pct=WICK_MIN_PCT,
+    wick_recent_bars=WICK_RECENT_BARS,
+    intrabar_ctx=None,
+):
+    result = detect_wick_signal(
+        df, min_pct=wick_min_pct, recent_bars=wick_recent_bars
+    )
+    if not result:
+        print(f"{symbol_name} 最新K线无影线信号")
+        return
+
+    k0 = result["k0"]
+    now_ts = result["ts"]
+    direction = result["direction"]
+    direction_cn = "看空" if direction == "short" else "看多"
+    emoji = "🔴" if direction == "short" else "🟢"
+    wick_cn = "上影线" if result["wick_type"] == "upper" else "下影线"
+
+    print(
+        f"{symbol_name} 检测到{wick_cn}信号（{direction_cn}，"
+        f"K0幅度 {result['wick_pct']:.2f}%）"
+    )
+
+    if not allow_signal("wick", symbol_name, now_ts, SIGNAL_COOLDOWN):
+        print(f"{symbol_name} 影线信号已发送或冷却中")
+        return
+
+    ts1 = k0["ts"].strftime("%Y-%m-%d %H:%M")
+    ts2 = (k0["ts"] + BAR_DURATION).strftime("%Y-%m-%d %H:%M")
+
+    tag = "（盘中）" if intrabar_ctx else ""
+    msg = f"{emoji} {symbol_name} 15m {wick_cn}信号（{direction_cn}）{tag}\n"
+    msg += f"⏰ 时间: {ts1} ~ {ts2}\n"
+    msg += f"💰 价格: {k0['close']:,.2f}\n"
+    msg += f"📉 涨跌幅: {k0['change_pct']:+,.2f}%\n"
+    msg += (
+        f"🕯️ 开/高/低/收: {k0['open']:,.2f} / {k0['high']:,.2f} / "
+        f"{k0['low']:,.2f} / {k0['close']:,.2f}\n"
+    )
+    msg += (
+        f"📏 K0 {wick_cn}幅度: {result['wick_pct']:.2f}% "
+        f"(阈值 {wick_min_pct:.2f}%)\n"
+    )
+    msg += f"📊 近{result['lookback']}根最高: {result['recent_high']:,.2f}\n"
+    msg += f"📊 近{result['lookback']}根最低: {result['recent_low']:,.2f}\n"
+    msg += (
+        f"🔎 新高/新低由近 {result['recent_bars']} 根内某 K 达到"
+        f"（含 K0）\n"
+    )
+
+    if intrabar_ctx:
+        msg += f"⏳ 盘中进度: {intrabar_ctx['progress']*100:.0f}%\n"
+
+    msg += "\n"
+    if direction == "short":
+        msg += (
+            f"🔴 条件: K0 上影线 > {wick_min_pct:.2f}%，"
+            f"且近{result['recent_bars']}根内有 K 达到近"
+            f"{result['lookback']}根最高价"
+        )
+    else:
+        msg += (
+            f"🟢 条件: K0 下影线 > {wick_min_pct:.2f}%，"
+            f"且近{result['recent_bars']}根内有 K 达到近"
+            f"{result['lookback']}根最低价"
+        )
+
+    if send_message(msg, symbol_name):
+        mark_signal_sent("wick", symbol_name, now_ts)
+        with open(
+            f"{symbol_name}_15m_wick_signal.txt",
+            "a", encoding="utf-8",
+        ) as f:
+            f.write(msg + "\n\n")
+        print(f"已发送 {symbol_name} {wick_cn}信号（{direction_cn}）")
+
+
+# ============================================================
 # 实时模式入口
 # ============================================================
 
@@ -760,6 +984,8 @@ def run_live(
     df, symbol_name,
     surge_ratio=VOLUME_SURGE_RATIO,
     ma55_ratio=MA55_PIERCE_RATIO,
+    wick_min_pct=WICK_MIN_PCT,
+    wick_recent_bars=WICK_RECENT_BARS,
     intrabar=False,
 ):
     print("\n========== 实时监控 ==========")
@@ -770,6 +996,8 @@ def run_live(
     )
     print(f"成交量激增阈值: {surge_ratio:.2f}x")
     print(f"MA55 穿透倍数阈值: {ma55_ratio:.2f}x")
+    print(f"影线最小幅度阈值: {wick_min_pct:.2f}%")
+    print(f"影线新高/新低回溯根数: {wick_recent_bars}")
 
     if intrabar:
         ctx = get_intrabar_context(df)
@@ -786,6 +1014,9 @@ def run_live(
                 f"估算完整量 {ctx['vol_est']:,.2f}"
             )
             check_ma55_latest(df, symbol_name, ma55_ratio, ctx)
+            check_wick_latest(
+                df, symbol_name, wick_min_pct, wick_recent_bars, ctx
+            )
 
             if ctx["progress"] < INTRABAR_MIN_PROGRESS:
                 print(
@@ -805,7 +1036,7 @@ def run_live(
         .sort_values("ts")
         .reset_index(drop=True)
     )
-    min_len = max(MA55_LOOKBACK, 2)
+    min_len = max(MA55_LOOKBACK, WICK_LOOKBACK, 2)
     if len(closed_df) < min_len:
         print(f"已收盘K线不足 {min_len} 根，无法检测")
         return
@@ -825,6 +1056,9 @@ def run_live(
 
     check_ma55_latest(closed_df, symbol_name, ma55_ratio)
     check_volume_surge_latest(closed_df, symbol_name, surge_ratio)
+    check_wick_latest(
+        closed_df, symbol_name, wick_min_pct, wick_recent_bars
+    )
 
     print("\n========== 实时检测完成 ==========")
 
@@ -835,7 +1069,7 @@ def run_live(
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="加密货币 15m 成交量激增 + MA55 穿透",
+        description="加密货币 15m 成交量激增 + MA55 穿透 + 影线",
         formatter_class=argparse.RawTextHelpFormatter,
     )
     parser.add_argument("symbol", help="交易对，例如 BTC / ETH / SOL")
@@ -865,6 +1099,17 @@ def parse_args():
             f"默认 {MA55_PIERCE_RATIO:.1f}"
         ),
     )
+    parser.add_argument(
+        "--wick-min-pct", type=float, default=WICK_MIN_PCT,
+        help=f"影线最小幅度百分比（默认 {WICK_MIN_PCT:.2f}%）",
+    )
+    parser.add_argument(
+        "--wick-recent-bars", type=int, default=WICK_RECENT_BARS,
+        help=(
+            "影线信号中，新高/新低可由最近多少根 K 达到"
+            "（含当前 K，默认 %d）" % WICK_RECENT_BARS
+        ),
+    )
     return parser.parse_args()
 
 
@@ -886,12 +1131,20 @@ def main():
     inst_id = SYMBOL_MAP[symbol]
     surge_ratio = args.surge_ratio
     ma55_ratio = args.ma55_ratio
+    wick_min_pct = args.wick_min_pct
+    wick_recent_bars = args.wick_recent_bars
 
     if surge_ratio <= 0:
         print("--surge-ratio 必须大于 0")
         sys.exit(1)
     if ma55_ratio <= 0:
         print("--ma55-ratio 必须大于 0")
+        sys.exit(1)
+    if wick_min_pct <= 0:
+        print("--wick-min-pct 必须大于 0")
+        sys.exit(1)
+    if wick_recent_bars < 1:
+        print("--wick-recent-bars 必须 >= 1")
         sys.exit(1)
 
     live = args.live or args.intrabar
@@ -910,6 +1163,8 @@ def main():
     )
     print(f"成交量激增阈值: {surge_ratio:.2f}x")
     print(f"MA55 穿透倍数阈值: {ma55_ratio:.2f}x")
+    print(f"影线最小幅度阈值: {wick_min_pct:.2f}%")
+    print(f"影线新高/新低回溯根数: {wick_recent_bars}")
 
     target_date = None
     if not live:
@@ -946,6 +1201,8 @@ def main():
             run_live(
                 df, symbol, surge_ratio,
                 ma55_ratio,
+                wick_min_pct=wick_min_pct,
+                wick_recent_bars=wick_recent_bars,
                 intrabar=intrabar,
             )
         else:
@@ -953,6 +1210,8 @@ def main():
                 df, symbol, target_date,
                 surge_ratio=surge_ratio,
                 ma55_ratio=ma55_ratio,
+                wick_min_pct=wick_min_pct,
+                wick_recent_bars=wick_recent_bars,
             )
 
     except Exception as e:

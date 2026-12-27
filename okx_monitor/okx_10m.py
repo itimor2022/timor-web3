@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 
 """
-加密货币 10分钟（2×5m）成交量激增 + 前高/前低突破反转 信号
+加密货币 10分钟（2×5m）成交量激增信号
 
 OKX 无 10m 周期 → 请求 5m K 线，每 2 根合并成 1 根 10m。
 
@@ -12,12 +12,7 @@ OKX 无 10m 周期 → 请求 5m K 线，每 2 根合并成 1 根 10m。
     --intrabar 盘中模式不受此限制。
 
 信号：
-    1. 成交量激增：K0 >= K1 × surge_ratio（默认 4.0）
-    2. 前高/前低突破反转：
-        看空：前4根K线中的最高价 == 最近30根K线的最高价
-              且当前K收盘价 < 前4根每根K线的实体下沿（min(open, close)）
-        看多：前4根K线中的最低价 == 最近30根K线的最低价
-              且当前K收盘价 > 前4根每根K线的实体上沿（max(open, close)）
+    成交量激增：K0 >= K1 × surge_ratio（默认 3.6）
 
 时间：北京时间 UTC+8
 """
@@ -56,12 +51,7 @@ SIGNAL_COOLDOWN = timedelta(minutes=10)
 # 是否只在 10m K 线刚收盘时刻（x:10/x:20/...）才报警
 ALERT_AT_BAR_CLOSE_ONLY = True
 
-VOLUME_SURGE_RATIO = 4
-
-# ★ 新的前高/前低突破反转信号参数
-BREAKOUT_LOOKBACK = 49     # 近49K
-BREAKOUT_PREV_BARS = 4     # 前4K
-BREAKOUT_EPS = 1e-9        # 浮点比较容差
+VOLUME_SURGE_RATIO = 3.6
 
 INTRABAR_MIN_PROGRESS = 1.0 / 3.0
 INTRABAR_EXTRAPOLATE = True
@@ -83,7 +73,7 @@ CHAT_ID_MAP = {
     "XSNDK": "-4850300375",
     "XNVDA": "-4850300375",
     "XANT":  "-4850300375",
-    "XMU":  "-4850300375",
+    "XMU":   "-4850300375",
     "ZEC":   "-4836241115",
     "HYPE":  "-4836241115",
     "XAU":   "-4836241115",
@@ -106,7 +96,7 @@ SYMBOL_MAP = {
     "XSOXL": "SOXL-USDT-SWAP",
     "XNVDA": "NVDA-USDT-SWAP",
     "XANT":  "ANT-USDT-SWAP",
-    "XMU":  "MU-USDT-SWAP",
+    "XMU":   "MU-USDT-SWAP",
 }
 
 
@@ -220,7 +210,6 @@ def cleanup_old_logs(retention_days=LOG_RETENTION_DAYS):
 
     append_suffixes = (
         "_10m_volume_surge_signal.txt",
-        "_10m_breakout_signal.txt",
     )
 
     ts_pattern = re.compile(
@@ -513,83 +502,6 @@ def detect_volume_surge_signal(df, surge_ratio=VOLUME_SURGE_RATIO):
     return None
 
 
-def detect_breakout_signal(
-    df,
-    lookback=BREAKOUT_LOOKBACK,
-    prev_bars=BREAKOUT_PREV_BARS,
-    eps=BREAKOUT_EPS,
-):
-    """
-    前高/前低突破反转信号：
-
-    看空：
-        前 prev_bars 根K线中的最高价 == 近 lookback 根K线的最高价
-        且 当前K收盘价 < 前 prev_bars 根每根的实体下沿 min(open, close)
-
-    看多：
-        前 prev_bars 根K线中的最低价 == 近 lookback 根K线的最低价
-        且 当前K收盘价 > 前 prev_bars 根每根的实体上沿 max(open, close)
-    """
-    min_len = max(lookback, prev_bars + 1)
-    if len(df) < min_len:
-        return None
-
-    k0 = df.iloc[-1]
-    prev = df.iloc[-(prev_bars + 1):-1]     # 前 prev_bars 根（不含当前K）
-    recent = df.iloc[-lookback:]            # 近 lookback 根（含当前K）
-
-    if prev.empty or recent.empty:
-        return None
-
-    close = k0["close"]
-    if pd.isna(close):
-        return None
-
-    # 前 prev_bars 根的极值
-    prev_max_high = float(prev["high"].max())
-    prev_min_low = float(prev["low"].min())
-
-    # 近 lookback 根的极值
-    recent_max_high = float(recent["high"].max())
-    recent_min_low = float(recent["low"].min())
-
-    # 前 prev_bars 根每根的实体上下沿
-    prev_body_high = prev[["open", "close"]].max(axis=1).astype(float)
-    prev_body_low = prev[["open", "close"]].min(axis=1).astype(float)
-
-    # 看空：前4根最高价 == 近30K最高价，且 close < 前4根每根实体下沿
-    if abs(prev_max_high - recent_max_high) < eps:
-        if bool((close < prev_body_low).all()):
-            return {
-                "direction": "short",
-                "k0": k0,
-                "prev_extreme": prev_max_high,
-                "recent_extreme": recent_max_high,
-                "prev_body_low": float(prev_body_low.max()),
-                "prev_body_high": float(prev_body_high.min()),
-                "lookback": lookback,
-                "prev_bars": prev_bars,
-                "ts": k0["ts"],
-            }
-
-    # 看多：前4根最低价 == 近30K最低价，且 close > 前4根每根实体上沿
-    if abs(prev_min_low - recent_min_low) < eps:
-        if bool((close > prev_body_high).all()):
-            return {
-                "direction": "long",
-                "k0": k0,
-                "prev_extreme": prev_min_low,
-                "recent_extreme": recent_min_low,
-                "prev_body_low": float(prev_body_low.max()),
-                "prev_body_high": float(prev_body_high.min()),
-                "lookback": lookback,
-                "prev_bars": prev_bars,
-                "ts": k0["ts"],
-            }
-
-    return None
-
-
 # ============================================================
 # 盘中上下文
 # ============================================================
@@ -646,22 +558,6 @@ def format_volume_surge_signal(k, result):
     )
 
 
-def format_breakout_signal(k, result):
-    ts1 = k["ts"].strftime("%m-%d %H:%M")
-    ts2 = (k["ts"] + BAR_DURATION).strftime("%m-%d %H:%M")
-    direction_cn = "看多" if result["direction"] == "long" else "看空"
-    if result["direction"] == "short":
-        extreme_label = "前4K最高 = 近30K最高"
-    else:
-        extreme_label = "前4K最低 = 近30K最低"
-    return (
-        f"{ts1} ~ {ts2} | {k['close']:,.2f} | {k['change_pct']:+,.2f}%\n"
-        f" - 前高/前低突破反转信号（{direction_cn}）: "
-        f"{extreme_label} {result['prev_extreme']:,.2f} | "
-        f"前4K实体区间 {result['prev_body_low']:,.2f} ~ {result['prev_body_high']:,.2f}\n"
-    )
-
-
 # ============================================================
 # 模拟模式扫描
 # ============================================================
@@ -683,7 +579,6 @@ def scan_date(
     log_file = f"{symbol_name}_{target_date.strftime('%Y%m%d')}_signal_10m.txt"
 
     total_volume_surge = 0
-    total_breakout = 0
     out_lines = []
 
     for i in range(1, len(df)):
@@ -695,24 +590,9 @@ def scan_date(
             out_lines.append(format_volume_surge_signal(k0, result) + "-" * 30 + "\n")
             total_volume_surge += 1
 
-    min_idx = max(BREAKOUT_LOOKBACK, BREAKOUT_PREV_BARS + 1)
-    for i in range(min_idx - 1, len(df)):
-        k0 = df.iloc[i]
-        if not (target_start <= k0["ts"] < target_end):
-            continue
-        result = detect_breakout_signal(df.iloc[:i + 1])
-        if result:
-            out_lines.append(format_breakout_signal(k0, result) + "-" * 30 + "\n")
-            total_breakout += 1
-
     with open(log_file, "w", encoding="utf-8") as f:
         f.write(f"成交量激增阈值: {surge_ratio:.2f}x\n")
-        f.write(
-            f"前高/前低突破反转: 前{BREAKOUT_PREV_BARS}K极值 == "
-            f"近{BREAKOUT_LOOKBACK}K极值\n"
-        )
-        f.write(f"成交量激增信号数量: {total_volume_surge}\n")
-        f.write(f"前高/前低突破信号数量: {total_breakout}\n\n")
+        f.write(f"成交量激增信号数量: {total_volume_surge}\n\n")
         for line in out_lines:
             f.write(line)
 
@@ -720,7 +600,6 @@ def scan_date(
     print(f"交易对: {symbol_name}")
     print(f"日期: {target_date}")
     print(f"成交量激增信号: {total_volume_surge}")
-    print(f"前高/前低突破信号: {total_breakout}")
     print(f"结果文件: {log_file}")
 
     if out_lines:
@@ -790,68 +669,6 @@ def check_volume_surge_latest(
         print(f"已发送 {symbol_name} 成交量激增信号")
 
 
-def check_breakout_latest(df, symbol_name="BTC", intrabar_ctx=None):
-    result = detect_breakout_signal(df)
-    if not result:
-        print(f"{symbol_name} 最新K线无前高/前低突破信号")
-        return
-
-    k0 = result["k0"]
-    now_ts = result["ts"]
-    direction = result["direction"]
-    direction_cn = "看多" if direction == "long" else "看空"
-    emoji = "🔴" if direction == "short" else "🟢"
-
-    print(f"{symbol_name} 检测到前高/前低突破反转信号（{direction_cn}）")
-
-    if not should_alert_now(intrabar=bool(intrabar_ctx)):
-        print(f"{symbol_name} 不在报警时间窗口（北京时间整点10分）内，跳过")
-        return
-
-    if not allow_signal("breakout", symbol_name, now_ts, SIGNAL_COOLDOWN):
-        print(f"{symbol_name} 前高/前低突破信号已发送或冷却中")
-        return
-
-    ts1 = k0["ts"].strftime("%Y-%m-%d %H:%M")
-    ts2 = (k0["ts"] + BAR_DURATION).strftime("%Y-%m-%d %H:%M")
-
-    tag = "（盘中）" if intrabar_ctx else ""
-    msg = f"{emoji} {symbol_name} 10m 前高/前低突破反转信号（{direction_cn}）{tag}\n"
-    msg += f"⏰ 时间: {ts1} ~ {ts2}\n"
-    msg += f"💰 价格: {k0['close']:,.2f}\n"
-    msg += f"📉 涨跌幅: {k0['change_pct']:+,.2f}%\n"
-
-    if direction == "short":
-        msg += f"📈 前4K最高 = 近30K最高: {result['prev_extreme']:,.2f}\n"
-        msg += f"🕯️ 当前收盘: {k0['close']:,.2f} < 前4K实体下沿 {result['prev_body_low']:,.2f}\n"
-    else:
-        msg += f"📉 前4K最低 = 近30K最低: {result['prev_extreme']:,.2f}\n"
-        msg += f"🕯️ 当前收盘: {k0['close']:,.2f} > 前4K实体上沿 {result['prev_body_high']:,.2f}\n"
-
-    if intrabar_ctx:
-        msg += f"⏳ 盘中进度: {intrabar_ctx['progress']*100:.0f}%\n"
-
-    msg += "\n"
-    if direction == "short":
-        msg += (
-            f"🔴 条件: 前4K最高价是近30K最高价，"
-            f"且当前K收盘低于前4K所有实体下沿"
-        )
-    else:
-        msg += (
-            f"🟢 条件: 前4K最低价是近30K最低价，"
-            f"且当前K收盘高于前4K所有实体上沿"
-        )
-
-    if send_message(msg, symbol_name):
-        mark_signal_sent("breakout", symbol_name, now_ts)
-        with open(
-            f"{symbol_name}_10m_breakout_signal.txt", "a", encoding="utf-8"
-        ) as f:
-            f.write(msg + "\n\n")
-        print(f"已发送 {symbol_name} 前高/前低突破反转信号（{direction_cn}）")
-
-
 # ============================================================
 # 实时模式入口
 # ============================================================
@@ -868,10 +685,6 @@ def run_live(
         f"{'盘中（检测未收盘K线）' if intrabar else '收盘后（检测最新已收盘K线）'}"
     )
     print(f"成交量激增阈值: {surge_ratio:.2f}x")
-    print(
-        f"前高/前低突破反转: "
-        f"前{BREAKOUT_PREV_BARS}K极值 == 近{BREAKOUT_LOOKBACK}K极值"
-    )
     print(f"仅在整点10分报警: {ALERT_AT_BAR_CLOSE_ONLY and not intrabar}")
 
     if intrabar:
@@ -888,8 +701,6 @@ def run_live(
                 f"实际成交量 {ctx['vol_actual']:,.2f} → "
                 f"估算完整量 {ctx['vol_est']:,.2f}"
             )
-            check_breakout_latest(df, symbol_name, ctx)
-
             if ctx["progress"] < INTRABAR_MIN_PROGRESS:
                 print(
                     f"盘中进度过低（<{INTRABAR_MIN_PROGRESS*100:.0f}%），"
@@ -908,9 +719,8 @@ def run_live(
         .sort_values("ts")
         .reset_index(drop=True)
     )
-    min_len = max(BREAKOUT_LOOKBACK, 2)
-    if len(closed_df) < min_len:
-        print(f"已收盘K线不足 {min_len} 根，无法检测")
+    if len(closed_df) < 2:
+        print("已收盘K线不足 2 根，无法检测")
         return
 
     print(f"已收盘K线数量: {len(closed_df)}")
@@ -920,7 +730,6 @@ def run_live(
     print(f"最新成交量: {latest['vol']:,.2f}")
     print(f"最新涨跌幅: {latest['change_pct']:+.2f}%")
 
-    check_breakout_latest(closed_df, symbol_name)
     check_volume_surge_latest(closed_df, symbol_name, surge_ratio)
 
     print("\n========== 实时检测完成 ==========")
@@ -932,7 +741,7 @@ def run_live(
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="加密货币 10m（2×5m）成交量激增 + 前高/前低突破反转",
+        description="加密货币 10m（2×5m）成交量激增信号",
         formatter_class=argparse.RawTextHelpFormatter,
     )
     parser.add_argument("symbol", help="交易对，例如 BTC / ETH / SOL")
@@ -980,10 +789,6 @@ def main():
         f"{datetime.now(timezone.utc) + timedelta(hours=TIMEZONE_OFFSET)}"
     )
     print(f"运行模式: {'盘中' if intrabar else ('实时' if live else '模拟')}")
-    print(
-        f"前高/前低突破反转: "
-        f"前{BREAKOUT_PREV_BARS}K极值 == 近{BREAKOUT_LOOKBACK}K极值"
-    )
     print(f"仅在整点10分报警: {ALERT_AT_BAR_CLOSE_ONLY and not intrabar}")
 
     target_date = None
